@@ -317,6 +317,7 @@ def run_solution_experiment(
     with summary_path.open("w", encoding="utf-8") as file:
         json.dump(summary, file, indent=2)
     write_solution_markdown(output_dir / "solution_summary.md", summary)
+    write_solution_figures(output_dir, summary)
     return detail_path, summary_path
 
 
@@ -440,6 +441,123 @@ def write_solution_markdown(path: Path, summary: Dict[str, object]) -> None:
         lines.append("")
 
     path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def short_model_name(model_name: str) -> str:
+
+    if "distilbert" in model_name.lower():
+        return "DistilBERT"
+    if "roberta" in model_name.lower():
+        return "RoBERTa-base"
+    return model_name.split("/")[-1]
+
+
+def summary_lookup(summary: Dict[str, object]) -> Dict[Tuple[str, str], Dict[str, object]]:
+
+    return {
+        (str(item["model"]), str(item["method"])): item
+        for item in summary["summaries"]
+    }
+
+
+def write_solution_figures(output_dir: Path, summary: Dict[str, object]) -> None:
+
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("matplotlib is not installed; skipping figure generation.")
+        return
+
+    lookup = summary_lookup(summary)
+    models = [str(model) for model in summary["models"]]
+    preferred_methods = [method for method in ["baseline", "pbce"] if method in summary["methods"]]
+    if not preferred_methods:
+        print("No baseline/PBCE methods found; skipping figure generation.")
+        return
+
+    figure_dir = output_dir / "figures"
+    figure_dir.mkdir(parents=True, exist_ok=True)
+
+    colors = {"baseline": "#1f77b4", "pbce": "#d62728", "sliding_window": "#2ca02c"}
+    markers = {"baseline": "o", "pbce": "s", "sliding_window": "^"}
+    labels = {"baseline": "Single-pass", "pbce": "PBCE", "sliding_window": "Sliding window"}
+
+    fig, axes = plt.subplots(1, len(models), figsize=(6.8, 2.9), sharey=True)
+    if len(models) == 1:
+        axes = [axes]
+
+    for axis, model_name in zip(axes, models):
+        for method in preferred_methods:
+            item = lookup.get((model_name, method))
+            if item is None:
+                continue
+            rows = item["results_by_quintile"]
+            quintiles = [int(row["quintile"]) for row in rows]
+            f1_values = [float(row["mean_f1"]) for row in rows]
+            axis.plot(
+                quintiles,
+                f1_values,
+                marker=markers.get(method, "o"),
+                linewidth=2,
+                color=colors.get(method),
+                label=labels.get(method, method),
+            )
+        axis.set_title(short_model_name(model_name), fontsize=10, fontweight="bold")
+        axis.set_xlabel("Answer position quintile")
+        axis.set_xticks([1, 2, 3, 4, 5])
+        axis.grid(True, alpha=0.3)
+
+    axes[0].set_ylabel("Token F1")
+    axes[0].set_ylim(0.55, 0.84)
+    axes[-1].legend(loc="lower center", bbox_to_anchor=(0.5, -0.38), ncol=2, fontsize=8)
+    fig.suptitle("Token F1 Across Answer-Position Quintiles", fontsize=11, fontweight="bold")
+    fig.tight_layout()
+    fig.savefig(figure_dir / "f1_by_position.png", dpi=220, bbox_inches="tight")
+    plt.close(fig)
+
+    x_labels = [short_model_name(model) for model in models]
+    baseline_ece = [
+        float(lookup[(model, "baseline")]["overall_ece"])
+        if (model, "baseline") in lookup
+        else 0.0
+        for model in models
+    ]
+    pbce_ece = [
+        float(lookup[(model, "pbce")]["overall_ece"])
+        if (model, "pbce") in lookup
+        else 0.0
+        for model in models
+    ]
+
+    fig, axis = plt.subplots(figsize=(4.6, 3.0))
+    positions = list(range(len(models)))
+    width = 0.34
+    axis.bar(
+        [pos - width / 2 for pos in positions],
+        baseline_ece,
+        width,
+        label="Single-pass",
+        color=colors["baseline"],
+    )
+    axis.bar(
+        [pos + width / 2 for pos in positions],
+        pbce_ece,
+        width,
+        label="PBCE",
+        color=colors["pbce"],
+    )
+    axis.set_xticks(positions)
+    axis.set_xticklabels(x_labels)
+    axis.set_ylabel("Expected Calibration Error")
+    axis.set_ylim(0, max(baseline_ece + pbce_ece + [0.3]) * 1.12)
+    axis.grid(True, axis="y", alpha=0.3)
+    axis.legend(loc="lower center", bbox_to_anchor=(0.5, -0.35), ncol=2, fontsize=8)
+    axis.set_title("Calibration Error by Method", fontsize=11, fontweight="bold")
+    fig.tight_layout()
+    fig.savefig(figure_dir / "ece_comparison.png", dpi=220, bbox_inches="tight")
+    plt.close(fig)
+
+    print(f"Saved figures to: {figure_dir}")
 
 
 def parse_args() -> argparse.Namespace:
